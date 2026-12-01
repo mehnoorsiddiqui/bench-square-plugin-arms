@@ -52,10 +52,25 @@ Change only what the new version forces. Keep the signature of every method, rec
 4. If the result is wrong, fix what the code means, not only its types. Find out what the API means when it sends that value (the member's doc comment, the provider's docs). A record with a member left out usually still exists and still affects the result; you only know less about it. Handle it on those terms. Do not leave the comparison because it compiles, filter out records that lack the value, substitute `""`, a default or a placeholder that matches nothing, or throw where the old code returned an answer. Throw only when no correct answer exists, and report it.
 5. If the project has tests, add one that feeds the example in and checks the final result.
 
-## 5. Remove what the new version removed
+## 5. Replace what the new version removed
 
-When the new version removes a member and names nothing in its place, delete the code that set it, change any test that asserts it in the same way, and report the behaviour that is lost. A model's extension-data bag carries fields the API defines that this SDK never modelled; a member the new version removed stays removed.
+For each operation, model or member your code uses that the new version removes, do these in order:
+
+1. Write down what your code used it for, as the result its caller relies on, not as the name of the SDK member.
+2. Search the new version for what gives that result now. Read the removed member's doc comment and any `[Obsolete]` message in the old version. List every operation of the controller that lost it and of the controllers that work on the same records, and read their doc comments. Keep the command you searched with.
+3. If the new version gives that result, rewrite the body of your method to get it that way. The method, its signature, its callers and the tests that call it stay as they are.
+4. If the search finds nothing, the method still stays. Make it fail the way your code already reports a provider failure, and report the behaviour that is lost and the search that found nothing. For a removed model member with nothing in its place, delete the code that set it and change a test only where it asserts that member.
+
+A method of your own code that is deleted, left with an empty body, or returns success without calling the API is a defect: its callers go on as if the work was done. A model's extension-data bag carries fields the API defines that this SDK never modelled; a member the new version removed stays removed.
 
 ## 6. Finish
 
-Keep all other behaviour the same. In the summary, say how you compared the two versions, list each change you found that still compiles and what you did about it, list each member that can now come back differently with the example you traced and the result before and after your change, and report any behaviour the new version cannot keep. Claim a check only if you can name the command that made it.
+Before the summary, print every declaration and test your change took out of your own code, and read all of it. `<start>` is the commit you began from:
+
+```
+git diff -U0 <start> -- . | grep -vE '^(---|\+\+\+) ' | grep -E '^-.*\b(public|internal|protected)\b|^-\s*\[(Fact|Theory|Test|TestMethod|TestCase)'
+```
+
+For each line, find the line that replaced it. Where nothing replaced it, or the signature differs, restore it, or name the change in the new SDK that made the old one impossible.
+
+Keep all other behaviour the same. In the summary, say how you compared the two versions, list each change you found that still compiles and what you did about it, list each member that can now come back differently with the example you traced and the result before and after your change, name what replaced each thing the new version removed and where you found it, list each declaration or test you removed with its reason, and report any behaviour the new version cannot keep. Claim a check only if you can name the command that made it.
