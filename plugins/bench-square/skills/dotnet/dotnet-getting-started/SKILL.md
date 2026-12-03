@@ -17,7 +17,7 @@ Usage companions: `dotnet-client-initialization`, `dotnet-authentication`, `dotn
 | --- | --- |
 | API | Square |
 | NuGet package | `ApimaticBench.Square` (install version-less — see *Install* below) |
-| Source repo | https://github.com/mehnoorsiddiqui/bench-square-sdk-csharp (branch `3.0.0` — the ref this map documents) |
+| Source repo | https://github.com/mehnoorsiddiqui/bench-square-sdk-csharp (branch `5.0.1` — the ref this map documents) |
 | Root namespace | `Square` (the `using` namespace) |
 | Client class | `SquareClient` |
 | Options class | `SquareClientOptions` |
@@ -59,7 +59,7 @@ The map sits at the SDK root **inside the SDK source repo** and always matches t
 **Never grep, glob, `find` or otherwise scan the clone to locate anything** — the map and the name-is-path rule are the locator. Instead:
 
 1. Open `sdk-map.md` and follow its controller table to the operations pages in scope; read every contract fact (signature, error accessors, pagination) by lookup.
-2. **Silence means the default.** The index's defaults table states what holds for every operation (throw-only, no pagination, the default server group, inputs as one request record); an operation's block states only what differs. A block silent on pagination has none — take the default and move on rather than opening the source to confirm it.
+2. **Silence means the default.** The index's defaults table states what holds for every operation (throw-only, no sdk paging helper, the default server group, inputs as one request record); an operation's block states only what differs. A block silent on pagination has none — take the default and move on rather than opening the source to confirm it. The one exception: a block that lists a `cursor` parameter pages by that cursor even without a Pagination bullet — call again with the returned cursor until none comes back (see **dotnet-configuration-resilience**).
 3. The **HTTP verb/route and the endpoint's behavioural prose** live on the operation method itself — the XML `<remarks>` docs in the `Api/{Controller}.cs` file the page header names; what each input means is in the per-member docs on its request record. Read them there when wire-level detail or call-acceptance semantics matter; never reconstruct a route from memory.
 
 Keep lookups cheap — the rules that keep a session's context small:
@@ -77,18 +77,18 @@ The SDK source is where the map lives, so **getting it is the first step of SDK 
 ```bash
 # Linux/macOS:
 dir="${TMPDIR:-/tmp}/square-sdk-src/$(date +%Y%m%d-%H%M%S)"
-git clone --filter=blob:none --branch 3.0.0 https://github.com/mehnoorsiddiqui/bench-square-sdk-csharp "$dir"
+git clone --filter=blob:none --branch 5.0.1 https://github.com/mehnoorsiddiqui/bench-square-sdk-csharp "$dir"
 # Reuse "$dir" for the rest of your session (it is your clone path).
 ```
 
 ```powershell
 # Windows (PowerShell):
 $dir = "$env:TEMP\square-sdk-src\$(Get-Date -Format yyyyMMdd-HHmmss)"
-git clone --filter=blob:none --branch 3.0.0 https://github.com/mehnoorsiddiqui/bench-square-sdk-csharp $dir
+git clone --filter=blob:none --branch 5.0.1 https://github.com/mehnoorsiddiqui/bench-square-sdk-csharp $dir
 # Reuse $dir for the rest of your session (it is your clone path).
 ```
 
-The source you read is branch `3.0.0`: a branch is a moving target, not a pin — it can move after this plugin ships, and then the map you read describes code the package no longer matches. If a name from the map fails to compile, trust the compiler, re-read the source file the map's row names, and report the mismatch; never patch around it from memory.
+The source you read is branch `5.0.1`: a branch is a moving target, not a pin — it can move after this plugin ships, and then the map you read describes code the package no longer matches. If a name from the map fails to compile, trust the compiler, re-read the source file the map's row names, and report the mismatch; never patch around it from memory.
 
 The clone stays in the system temp directory, and `square-plan.md` never carries its path — the plan must stay portable.
 
