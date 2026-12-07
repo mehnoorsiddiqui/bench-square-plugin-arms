@@ -12,38 +12,33 @@ An upgrade skips the plan-first flow in `dotnet-integrate-square` (no `square-pl
 Compile errors show only the members whose type changed or that were removed. Other changes compile and still break the code: a validation attribute (`[StringLength]`, `[MaxLength]`, `[Range]`, `[RegularExpression]`, `[Minimum]`, `[Maximum]`) added or tightened, a default changed, an enum value added or dropped, a wire name changed, or a member the API sends back that was always present can now be missing (required to optional, non-nullable to nullable), an enum it sends back gains values, or a list can now be empty. The SDK never checks validation attributes; the provider refuses the request at runtime (see `dotnet-models`). A value that comes back differently compiles and runs, but the old code was written assuming it could never occur.
 
 - Get both versions: the SDK source at both tags, or both package assemblies. Listing members from them is inspection.
-- Start from your code, and let commands, not your memory, decide which SDK files you read. The commands below cover operations (`Api/`), request records (`Requests/`), models and enums (`Models/`), errors (`Errors/`), environments (`Servers/`) and the client; only the runtime (`Core/`) is left out. `<sdk>` is the SDK source and `<project>` the folder of the code you are upgrading. Write every output to a file outside the project (the system temp directory). Use your shell's equivalent of each command if it has no `grep` or `sed`.
+- Start from your code, and let a script, not your memory, decide which SDK files you read. `scripts/sdk-upgrade-diff.sh`, in the same folder as this skill file, does it. It covers operations (`Api/`), request records (`Requests/`), models and enums (`Models/`), errors (`Errors/`), environments (`Servers/`) and the client; only the runtime (`Core/`) is left out. `<sdk>` is the SDK source checkout, `<project>` the folder of the code you are upgrading, `<tmp>` a folder outside the project (in the system temp directory), and `<script>` the script's path. Give every path in full: git runs the script from the top of whatever repository you are in. Run this one line from any shell, on any OS. It launches the script with Git's own bash, so do not swap in plain `bash` (on Windows that can start WSL) and do not rewrite the script's steps yourself:
 
-  1. List every file the new version changes, and keep the ones whose type your code names:
+  ```
+  git -c "alias.sdk-upgrade-diff=!bash '<script>'" sdk-upgrade-diff --sdk <sdk> --old <old-tag> --new <new-tag> --project <project> --out <tmp>
+  ```
 
-     ```
-     git -C <sdk> diff --name-only <old-tag> <new-tag> -- src/Square ':(exclude)src/Square/Core' > changed.txt
-     sed 's#.*/##; s#\.cs$##' changed.txt | sort -u > names.txt
-     grep -rhowF -f names.txt --include='*.cs' <project> | sort -u > used-names.txt
-     sed 's#.*#/&\\.cs$#' used-names.txt > used-patterns.txt
-     grep -E -f used-patterns.txt changed.txt > used-files.txt
-     ```
+  It writes these files to `<tmp>` and prints how many lines or files each holds:
 
-  2. Add the files your code reaches without naming them: the type of every member your code reads or sets on a listed type (`transaction.Tenders` reaches `Tender`), and the `Api/` file of every operation it calls. Add to `used-files.txt` and note why; never take a file off it.
-  3. Read the diff of every listed file, with the lines around each change, so that every attribute arrives inside its record and next to its member. Doc comments are filtered out here; you read them in the last bullet of this step:
+  | File | What it holds |
+  | --- | --- |
+  | `changed.txt` | every SDK file the new version changes |
+  | `names.txt`, `used-names.txt` | the type name of each changed file, and the ones your code uses (whole word, case-sensitive) |
+  | `used-files.txt` | the changed files whose type your code names |
+  | `used-diff.txt` | the diff of every file in `used-files.txt`, with the lines around each change, so that every attribute arrives inside its record and next to its member; hunks that change only doc comments are left out |
+  | `no-code-change.txt` | files in `used-files.txt` with no code change (only doc comments changed, or nothing did) |
+  | `limits.txt` | every changed file in the whole SDK in which a validation attribute changed, with its record and member |
+  | `added.txt`, `removed.txt` | files the new version adds and removes; step 5 searches them |
 
-     ```
-     git -C <sdk> diff -U3 <old-tag> <new-tag> -- $(cat used-files.txt) | grep -vE '^[ +-]\s*///' > used-diff.txt
-     ```
+  Then:
 
-     If this diff shows a member whose type is not listed yet, go back to 2.
-  4. Then check the whole SDK for changed limits. This prints every changed file in which a validation attribute changed, with its record and member:
+  1. Add the files your code reaches without naming them: the type of every member your code reads or sets on a listed type (`transaction.Tenders` reaches `Tender`), and the `Api/` file of every operation it calls. Edit `used-files.txt` itself: one path per line, with the reason on its own line above it, starting with `#`. Never take a file off it. Run the same line again: it keeps your lines and rebuilds the diffs.
+  2. Read `used-diff.txt` to the end. If it shows a member whose type is not listed yet, go back to 1.
+  3. Read `limits.txt` to the end. For each record in it that is not in `used-files.txt`, search your code for it. If your code reaches it, add it and go back to 1; if not, say so in the table.
 
-     ```
-     git -C <sdk> diff --diff-filter=M -U2 -G'\[(StringLength|MaxLength|MinLength|Range|RegularExpression|Minimum|Maximum)\b' <old-tag> <new-tag> -- src/Square ':(exclude)src/Square/Core' | grep -vE '^[ +-]\s*///' > limits.txt
-     ```
-
-     For each record in it that is not in `used-files.txt`, search your code for it. If your code reaches it, add it and go back to 3; if not, say so in the table.
-  5. List the files the new version adds, by name only (`git -C <sdk> diff --diff-filter=A --name-only <old-tag> <new-tag> -- src/Square ':(exclude)src/Square/Core' > added.txt`). Step 5 searches it.
-
-  Read `used-diff.txt` and `limits.txt` to the end, in parts if they are long. Do not cut any of these outputs with `head`, `tail`, `Select-Object -First` or a filter of your own: these commands are the filters, and a limit is one line that a cut drops without telling you. Do not leave a file off the list because its diff is small: a one-line attribute change breaks code as surely as a removed member.
-- Before editing, write a table to a file outside the project (`step1-table.md` in the system temp directory), with one row for every SDK member your code sets or reads and one for every value it builds itself (keys, ids, references, joined strings): the member, its type, attributes and default in the old and new versions; for a value the code builds, the longest value the code can produce; and, for a member the code reads, what the new version can send back that the old one never did (missing, null, empty, a new enum value). Fill every row from `used-diff.txt` and `limits.txt`. A table you keep in your head is not written.
-- Then read the doc comments the diff left out. Important behavioural changes are described in the doc comments of the models and operations your code uses, and a comment can change where the code does not. For every row in the table, and for every operation, model or member your code uses that the new version removed, read its declaration with its doc comment at both tags (`git show <old-tag>:<file>`, `git show <new-tag>:<file>`). The doc comment is where a default, a filter, a paging rule or the purpose of a removed member is explained. Filter out `///` only from the two diffs above, never from these reads or any other file you read.
+  Read every file in parts if it is long. Do not cut any of them with `head`, `tail`, `Select-Object -First` or a filter of your own: the script is the filter, and a limit is one line that a cut drops without telling you. Do not leave a file off the list because its diff is small: a one-line attribute change breaks code as surely as a removed member. If the script stops with an error, fix what it names (a tag, a path, the git version) and run it again; do not do its steps by hand.
+- Before editing, write a table to `<tmp>/step1-table.md`, with one row for every SDK member your code sets or reads and one for every value it builds itself (keys, ids, references, joined strings): the member, its type, attributes and default in the old and new versions; for a value the code builds, the longest value the code can produce; and, for a member the code reads, what the new version can send back that the old one never did (missing, null, empty, a new enum value). Fill every row from `used-diff.txt` and `limits.txt`. A table you keep in your head is not written.
+- Then read the doc comments the diff left out, including every file in `no-code-change.txt`. Important behavioural changes are described in the doc comments of the models and operations your code uses, and a comment can change where the code does not. For every row in the table, and for every operation, model or member your code uses that the new version removed, read its declaration with its doc comment at both tags (`git show <old-tag>:<file>`, `git show <new-tag>:<file>`). The doc comment is where a default, a filter, a paging rule or the purpose of a removed member is explained. Leave doc comments out only of the script's two diffs, never of these reads or any other file you read.
 
 ## 2. Load the companion for each kind of change
 
@@ -81,7 +76,7 @@ Change only what the new version forces. Keep the signature of every method, rec
 For each operation, model or member your code uses that the new version removes, do these in order:
 
 1. Write down what your code used it for, as the result its caller relies on, not as the name of the SDK member.
-2. Search the new version for what gives that result now. Read the removed member's doc comment and any `[Obsolete]` message in the old version. Then look in two places. First, the members the new version adds to models your code still uses: `used-diff.txt` from step 1 shows them, and a removed model or change type is often replaced by new fields on a model that stayed. Second, every operation of the controller that lost it and of the controllers that work on the same records, including new ones in `added.txt` from step 1; read their doc comments. Keep the command you searched with.
+2. Search the new version for what gives that result now. Read the removed member's doc comment and any `[Obsolete]` message in the old version. Then look in two places. First, the members the new version adds to models your code still uses: `used-diff.txt` from step 1 shows them, and a removed model or change type is often replaced by new fields on a model that stayed. Second, every operation of the controller that lost it and of the controllers that work on the same records, including new ones in `added.txt` from step 1, and check `removed.txt` for what went with it; read their doc comments. Keep the command you searched with.
 3. If the new version gives that result, rewrite the body of your method to get it that way. The method, its signature, its callers and the tests that call it stay as they are. If more than one candidate fits, compare them before choosing. Prefer the one that gives the result in the same call and leaves the records in the end state the old code left them in. A candidate that needs later calls to finish, or leaves pending what the old code completed, changes the method's behaviour. Use a new member only to replace something that was removed.
 4. If the search finds nothing, the method still stays. Make it fail the way your code already reports a provider failure, and report the behaviour that is lost and the search that found nothing. For a removed model member with nothing in its place, delete the code that set it and change a test only where it asserts that member.
 
@@ -105,7 +100,8 @@ If you catch yourself thinking one of these, stop and go back to the step named.
 
 | The thought | What is true | Step |
 | --- | --- | --- |
-| "I know which SDK types my code uses." | Memory misses the ones the code reaches through a property. Let the commands in step 1 build the list; add to it, never take away. | 1 |
+| "I know which SDK types my code uses." | Memory misses the ones the code reaches through a property. Let the script in step 1 build the list; add to it, never take away. | 1 |
+| "The script is awkward in my shell; I'll run its steps myself." | Hand-run steps are where files get dropped. Run the one launch line in step 1 as written; it works from any shell. | 1 |
 | "The diff is long; the first few hundred lines will do." | The lines you cut off are the ones you never check. Read every line of `used-diff.txt` and `limits.txt`, in parts if you need to. | 1 |
 | "That limit is on a type my code doesn't use." | Search for it first. A record your code builds inside another request is still sent. | 1, 4 |
 | "I saw the output." | Only if all of it reached you. A preview, a `head`, or output saved to a file you never opened is unread. | 1 |
