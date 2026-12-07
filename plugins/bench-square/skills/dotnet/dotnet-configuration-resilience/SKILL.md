@@ -438,7 +438,9 @@ await foreach (var result in client.{ApiGroup}.{Operation}Result(request, cancel
 > Not every list endpoint is paginated. An operation with no pagination metadata is a plain list call
 > (returns a list or a wrapper — see **dotnet-calling-endpoints**); to page one of those, drive its own
 > `page`/`perPage` query params yourself, stop when a page returns fewer than `perPage` items, and carry
-> the same page cap (see *Never leave a page loop unbounded* above).
+> the same page cap (see *Never leave a page loop unbounded* above). If it takes a `cursor` param
+> instead, pass the cursor each response returns and stop when a response returns none, under the same
+> page cap.
 
 ## Streaming (Server-Sent Events)
 
