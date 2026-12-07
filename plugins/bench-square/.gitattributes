@@ -1,0 +1,2 @@
+# Shell scripts must keep LF endings on every OS: bash cannot run a script with CRLF line ends.
+*.sh text eol=lf
