@@ -12,7 +12,8 @@
 #                       [--exclude <path-in-sdk>]... [--api <path-in-sdk>] [--ext cs]
 #                       [--limits-regex <regex>] [--comment-regex <regex>]
 #
-#   --sdk      The SDK source: a git checkout, or a git URL, which is cloned into <out>/sdk-src.
+#   --sdk      The SDK source: a git checkout, or a git URL, which is cloned into <out>/sdk-src. A partial
+#              clone (--filter=blob:none) works: the files the two tags need are fetched in one request.
 #   --old      The tag you upgrade from. Or give --package <id>: the version is read from that package's
 #              PackageReference in the project's .csproj files. A tag "v<version>" is tried too.
 #   --project  Folder of the code you upgrade. Repeatable: give the test project too.
@@ -23,28 +24,29 @@
 #
 # Writes to --out (the summary it prints says what to do with each file):
 #   used-files.txt    the changed files your code uses: those whose type it names, those it reaches through a
-#                     member it reads or sets, and the operation, request and response files of each operation
-#                     it calls. Every line the script adds has its reason on a '#' line above it. Add files it
+#                     member it reads or sets (also through a file that did not change), and the operation,
+#                     request and response files of each operation it calls. Every line the script adds has its reason on a '#' line above it. Add files it
 #                     missed the same way, then run the same command again: your lines are kept, the rest rebuilt.
 #   used-diff.txt     the diff of every file in used-files.txt, 3 lines of context, doc-comment-only hunks left out
 #   doc-diff.txt      the doc-comment-only hunks that used-diff.txt left out, minus hunks that only change links
 #   removed-used.txt  every member and type your code uses that the new version removes: its declaration and doc
 #                     comment at the old tag, where your code uses it, and the members the same file adds
-#   limits-used.txt   the hunks of limits.txt in files of used-files.txt
-#   limits-other.txt  the other files of limits.txt: your code neither names nor reaches them
+#   limits-used.txt   every hunk in which a validation attribute changed, in the files of used-files.txt
+#   limits-other.txt  the other files with such a hunk: your code neither names nor reaches them (their hunks
+#                     are in .work/limits.txt)
 #   enum-values.txt   every enum in used-files.txt: the values added or dropped since the old tag, and the full list
 #                     at the new tag for an enum that is new, that changed, or that is the new type of a member
 #                     whose type changed (an unchanged enum your code already used gets one line)
 #   no-code-change.txt  files in used-files.txt with no hunk in used-diff.txt (doc comments only, or no change)
-#   limits.txt        the raw diff the two limits files are split from: every hunk in the whole --src in which a
-#                     validation attribute changed. Not for reading; open it for the context of a limits-other.txt file
 #   added.txt         files the new version adds (a renamed file is listed here under its new name)
 #   removed.txt       files the new version removes (and renamed files, under their old name)
 #
 # Runs on Windows, macOS and Linux. Needs bash 3.2 or later (macOS's own is fine), git 2.30 or later, awk and
 # sort. On Windows, run it with Git's bash, not WSL's: from PowerShell or cmd, plain `bash` can start WSL, where
-# Windows paths do not exist. One launch line that picks the right bash on every OS:
-#   git -c "alias.sdk-upgrade-diff=!bash '<path>/sdk-upgrade-diff.sh'" sdk-upgrade-diff --sdk ... --new ... --project ...
+# Windows paths do not exist. One launch line that picks the right bash on every OS (the space after "!" keeps
+# interactive bash and zsh from reading "!bash" as a history expansion):
+#   git -c "alias.sdk-upgrade-diff=! bash '<path>/sdk-upgrade-diff.sh'" sdk-upgrade-diff --sdk ... --new ... --project ...
+# Paths may use / or \ on Windows; paths reach awk through the environment, never "awk -v", which eats backslashes.
 # Exit codes: 0 done, 2 bad arguments or tools, 3 git failed.
 set -euo pipefail
 
@@ -148,8 +150,8 @@ proj_grep() {
   case " $* " in *" -n "*) loc=1 ;; esac
   for p in "${projects[@]}"; do
     if git -C "$p" rev-parse --git-dir >/dev/null 2>&1; then git -C "$p" grep --untracked "$@" -- "*.$ext" || true
-    else git -C "$p" grep --no-index --exclude-standard "$@" -- "*.$ext" || true; fi | awk -v p="$p/" -v loc="$loc" '
-      { sub(/\r$/, ""); print (loc ? p : "") $0 }'
+    else git -C "$p" grep --no-index --exclude-standard "$@" -- "*.$ext" || true; fi | P="$p/" awk -v loc="$loc" '
+      { sub(/\r$/, ""); print (loc ? ENVIRON["P"] : "") $0 }'
   done
 }
 lines() { awk 'END { print NR }' "$1"; }
@@ -169,6 +171,34 @@ token_files() {
     ($1 in f) { n = split(substr(f[$1], 2), ps, SUBSEP); for (i = 1; i <= n; i++) print ps[i] "\t" $2 }' "${1:-$work/changed.txt}" -
 }
 
+# Splits "path<TAB>reason" lines: a changed file is listed in used-files.txt; an unchanged one goes only to
+# .work/walk.txt, so that step 3c looks inside it for members that lead to changed files, without listing it.
+route() {
+  cat > "$work/route.tsv"
+  awk -F '\t' 'FILENAME == ARGV[1] { c[$0]; next } NF && ($1 in c)' "$work/changed.txt" "$work/route.tsv" | append_used
+  awk -F '\t' 'FILENAME == ARGV[1] { c[$0]; next } NF && !($1 in c) { print $1 }' "$work/changed.txt" "$work/route.tsv" >> "$work/walk.txt"
+}
+
+# A partial clone (git clone --filter=blob:none) has the history but not the file contents, and git would fetch
+# each file the steps below read from the remote in a request of its own: minutes for a whole SDK. Fetch every
+# file the two tags hold under --src that is not there yet, in one request.
+# The remote it fetches from: extensions.partialclone (older git), or the remote marked promisor (git 2.4x+).
+promisor=$(git -C "$sdk" config --get extensions.partialclone 2>/dev/null \
+  || git -C "$sdk" config --get-regexp '^remote\..*\.promisor$' 2>/dev/null \
+     | awk 'tolower($2) == "true" { r = $1; sub(/^remote\./, "", r); sub(/\.promisor$/, "", r); print r; exit }' || true)
+if [ -n "$promisor" ]; then
+  { git -C "$sdk" ls-tree -r "$old" -- "$src"; git -C "$sdk" ls-tree -r "$new" -- "$src"; } 2>/dev/null \
+    | awk '$2 == "blob" { print $3 }' | sort -u > "$work/blobs.txt"
+  git -C "$sdk" rev-list --objects --no-walk --missing=print "$old" "$new" 2>/dev/null | sed -n 's/^?//p' \
+    | awk 'FILENAME == ARGV[1] { b[$0]; next } ($0 in b) && !s[$0]++' "$work/blobs.txt" - > "$work/fetch-blobs.txt" || true
+  if [ -s "$work/fetch-blobs.txt" ]; then
+    echo "sdk-upgrade-diff: $sdk is a partial clone; fetching the $(lines "$work/fetch-blobs.txt") files the two tags need in one request" >&2
+    git -C "$sdk" -c fetch.negotiationAlgorithm=noop fetch --quiet --no-tags --no-write-fetch-head --recurse-submodules=no \
+      --filter=blob:none --stdin "$promisor" < "$work/fetch-blobs.txt" \
+      || echo "sdk-upgrade-diff: that fetch failed; git fetches each file when it is read instead, which is slow" >&2
+  fi
+fi
+
 # 1. Every changed file, and its type name. --no-renames: a renamed file is listed under its old name and its new
 #    one, so code that names the old type still finds it (git's rename pairs are kept in .work/renames.tsv).
 g diff --no-renames --name-only --output="$work/changed.txt" "$old" "$new" -- "${spec[@]}"
@@ -183,7 +213,23 @@ else
 fi
 
 # 3. The changed files your code uses. Lines already in used-files.txt (yours and their '#' notes) are kept.
+#    An unchanged file your code uses is not listed, but step 3c still looks inside it (.work/walk.txt): a
+#    response that did not change can hold a list of a record that did.
 touch "$out/used-files.txt"
+: > "$work/walk.txt"
+g ls-tree -r --name-only "$new" -- "$src" | awk 'FILENAME == ARGV[1] { if (NF) ex[$0 "/"]; next }
+  { for (e in ex) if (index($0, e) == 1) next; print }' <(printf '%s\n' "${excludes[@]+"${excludes[@]}"}") - > "$work/all-files.txt"
+sort -u "$work/changed.txt" "$work/all-files.txt" > "$work/index.txt"
+awk -F/ -v ext=".$ext" '{ b=$NF; if (substr(b, length(b)-length(ext)+1) == ext) print substr(b, 1, length(b)-length(ext)) }' \
+  "$work/all-files.txt" | sort -u > "$work/all-names.txt"
+if [ -s "$work/all-names.txt" ]; then
+  proj_grep -h -o -w -F -f "$work/all-names.txt" | sort -u > "$work/used-all-names.txt"
+else
+  : > "$work/used-all-names.txt"
+fi
+awk -F/ -v ext=".$ext" 'FILENAME == ARGV[1] { u[$0]; next }
+  { b=$NF; if (substr(b, length(b)-length(ext)+1) == ext && substr(b, 1, length(b)-length(ext)) in u) print $0 "\tnamed in your code" }' \
+  "$work/used-all-names.txt" "$work/all-files.txt" | route
 #    a. Named: the type name is the file name (folders never match).
 awk -F/ -v ext=".$ext" 'FILENAME == ARGV[1] { u[$0]; next }
   { b=$NF; if (substr(b, length(b)-length(ext)+1) == ext && substr(b, 1, length(b)-length(ext)) in u) print $0 "\tnamed in your code" }' \
@@ -202,7 +248,7 @@ else
   : > "$work/calls.txt"
 fi
 if [ -s "$work/calls.txt" ]; then
-  awk -F. -v api="$api" -v ext=".$ext" '{ ops[$1] = ops[$1] ", " $0 } END { for (c in ops) print api "/" c ext "\toperation your code calls: " substr(ops[c], 3) }' \
+  API="$api" awk -F. -v ext=".$ext" '{ ops[$1] = ops[$1] ", " $0 } END { for (c in ops) print ENVIRON["API"] "/" c ext "\toperation your code calls: " substr(ops[c], 3) }' \
     "$work/calls.txt" | awk -F '\t' 'FILENAME == ARGV[1] { ch[$0]; next } ($1 in ch)' "$work/changed.txt" - | sort | append_used
   call_files=(); while IFS= read -r c; do call_files+=("$api/$c.$ext"); done < <(cut -d. -f1 "$work/calls.txt" | sort -u)
   ops_alt=$(cut -d. -f2 "$work/calls.txt" | sort -u | paste -sd'|' -)
@@ -213,20 +259,22 @@ if [ -s "$work/calls.txt" ]; then
         sig = line; sub(/\(.*/, "", sig); n = split(sig, w, /[^A-Za-z0-9_]+/); op = w[n]; if (!((c "." op) in call)) next
         t = line; gsub(/[^A-Za-z0-9_]+/, " ", t); m = split(t, tk, " ")
         for (k = 1; k <= m; k++) if (tk[k] ~ /^[A-Z]/ && tk[k] != op && tk[k] != "Task" && tk[k] != "ValueTask") print tk[k] "\trequest or response of " c "." op " (your code calls it)" }' \
-      "$work/calls.txt" - | token_files | sort -u -t "$(printf '\t')" -k1,1 | append_used
+      "$work/calls.txt" - | token_files "$work/index.txt" | sort -u -t "$(printf '\t')" -k1,1 | route
 fi
 
 #    c. Reached: the type of every member your code reads or sets (its name appears in your code) on a file
-#       already listed, at either tag; repeated for the files that adds, up to 4 levels. A changed file is added;
-#       so is an unchanged one when it is the new type of a member whose type changed (a string that became an
-#       enum: the enum file can be older than both tags).
-g ls-tree -r --name-only "$new" -- "$src" | awk 'FILENAME == ARGV[1] { if (NF) ex[$0 "/"]; next }
-  { for (e in ex) if (index($0, e) == 1) next; print }' <(printf '%s\n' "${excludes[@]+"${excludes[@]}"}") - > "$work/all-files.txt"
+#       already listed or in .work/walk.txt, at either tag; repeated for the files that adds, up to 4 levels. A
+#       changed file is listed and an unchanged one walked through; an unchanged one is listed too when it is
+#       the new type of a member whose type changed (a string that became an enum: the enum file can be older
+#       than both tags).
 prop_re='public[[:space:]][^(=]*[[:space:]][A-Za-z_][A-Za-z0-9_]*[[:space:]]*\{[[:space:]]*get'
-frontier=$(list_used)
+: > "$work/visited.txt"
 for depth in 1 2 3 4; do
-  to_array <<< "$frontier"
+  { list_used; cat "$work/walk.txt"; } \
+    | awk 'FILENAME == ARGV[1] { v[$0]; next } NF && !($0 in v) && !s[$0]++' "$work/visited.txt" - > "$work/frontier.txt"
+  to_array < "$work/frontier.txt"
   [ ${#used[@]} -gt 0 ] || break
+  cat "$work/frontier.txt" >> "$work/visited.txt"
   sdk_grep "$prop_re" "${used[@]}" | awk -v ext=".$ext" -v o="$old" '
     { sub(/\r$/, ""); i = index($0, ":"); tag = (substr($0, 1, i - 1) == o) ? "o" : "n"; r = substr($0, i + 1); j = index(r, ":"); path = substr(r, 1, j - 1); line = substr(r, j + 1)
       if (!match(line, /public[ \t][^(=]*[ \t][A-Za-z_][A-Za-z0-9_]*[ \t]*\{[ \t]*get/)) next
@@ -239,15 +287,13 @@ for depth in 1 2 3 4; do
   cut -f1 "$work/members.tsv" | sort -u > "$work/member-names.txt"
   if [ -s "$work/member-names.txt" ]; then proj_grep -h -o -w -F -f "$work/member-names.txt" | sort -u > "$work/used-members.txt"
   else : > "$work/used-members.txt"; fi
-  before=$(list_used)
   awk -F '\t' 'FILENAME == ARGV[1] { u[$0]; next } FNR == 1 { pass++ }
     pass == 1 && $4 == "o" { had[$3 SUBSEP $1]; was[$3 SUBSEP $1 SUBSEP $2]; next }
     pass == 2 && ($1 in u) && $4 == "n" && (($3 SUBSEP $1) in had) && !(($3 SUBSEP $1 SUBSEP $2) in was) {
       print $2 "\tthe type of " $3 "." $1 " changed to " $2 " (your code uses " $1 ")" }' \
     "$work/used-members.txt" "$work/members.tsv" "$work/members.tsv" | token_files "$work/all-files.txt" | sort -u -t "$(printf '\t')" -k1,1 | append_used
   awk -F '\t' 'FILENAME == ARGV[1] { u[$0]; next } ($1 in u) { print $2 "\treached through " $3 "." $1 " (your code uses " $1 ")" }' \
-    "$work/used-members.txt" "$work/members.tsv" | token_files | sort -u -t "$(printf '\t')" -k1,1 | append_used
-  frontier=$(list_used | awk 'FILENAME == ARGV[1] { had[$0]; next } !($0 in had)' <(printf '%s\n' "$before") -)
+    "$work/used-members.txt" "$work/members.tsv" | token_files "$work/index.txt" | sort -u -t "$(printf '\t')" -k1,1 | route
 done
 
 #    d. Lines that name no file at either tag.
@@ -288,10 +334,10 @@ fi
 
 # 5. Changed limits anywhere in the compared folder, with the record and member around them; then split by
 #    whether the file is in used-files.txt.
-g diff --diff-filter=MR -U2 -I"$comment_regex" -G"$limits_regex" --output="$out/limits.txt" "$old" "$new" -- "${spec[@]}"
-awk -v other="$out/limits-other.txt" 'FILENAME == ARGV[1] { u[$0]; next }
+g diff --diff-filter=MR -U2 -I"$comment_regex" -G"$limits_regex" --output="$work/limits.txt" "$old" "$new" -- "${spec[@]}"
+OTHER="$out/limits-other.txt" awk 'BEGIN { other = ENVIRON["OTHER"] } FILENAME == ARGV[1] { u[$0]; next }
   /^diff --git / { p = $0; sub(/^.* b\//, "", p); a = $3; sub(/^a\//, "", a); keep = (p in u) || (a in u); if (!keep) print p > other }
-  keep' "$work/used.txt" "$out/limits.txt" > "$out/limits-used.txt"
+  keep' "$work/used.txt" "$work/limits.txt" > "$out/limits-used.txt"
 touch "$out/limits-other.txt"
 
 # 6. Files the new version adds and removes.
@@ -395,7 +441,7 @@ else
 fi
 
 named=$(grep -c '^# named in your code$' "$out/used-files.txt" || true)
-reached=$(grep -c '^# \(reached through\|the type of\|request or response of\|operation your code calls\)' "$out/used-files.txt" || true)
+reached=$(grep -c -E '^# (reached through|the type of|request or response of|operation your code calls)' "$out/used-files.txt" || true)
 yours=$(( ${#used[@]} - named - reached ))
 [ "$yours" -ge 0 ] || yours=0
 removed_n=$(grep -c '^=== ' "$out/removed-used.txt" || true)

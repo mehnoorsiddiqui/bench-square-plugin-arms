@@ -15,15 +15,15 @@ Do all of step 1 before you change the package version. Once the build points at
 
 - Get both versions: the SDK source at both tags, or both package assemblies. Listing members from them is inspection.
 - Start from your code, and let a script, not your memory, decide which SDK files you read. `scripts/sdk-upgrade-diff.sh`, in the same folder as this skill file, does it. It covers operations (`Api/`), request records (`Requests/`), models and enums (`Models/`), errors (`Errors/`), environments (`Servers/`) and the client; only the runtime (`Core/`) is left out. In the line below:
-  - `<sdk>` is the SDK source: a checkout, or its git URL, which the script clones into `<tmp>/sdk-src`.
+  - `<sdk>` is the SDK source. Pass its git URL and let the script clone it into `<tmp>/sdk-src`; do not clone it yourself first. A checkout you already have works too.
   - `<package>` is the package id. The script reads the version you upgrade from out of the project's `.csproj`; to name it yourself, pass `--old <old-tag>` instead of `--package <package>`.
   - `<project>` is the folder of the code you are upgrading. Pass `--project` once more for each other folder that uses the SDK, the test project included.
   - `<tmp>` is a folder outside the project (in the system temp directory), and `<script>` is the script's path.
 
-  Give every path in full: git runs the script from the top of whatever repository you are in. Run this one line from any shell, on any OS. It launches the script with Git's own bash, so do not swap in plain `bash` (on Windows that can start WSL) and do not rewrite the script's steps yourself:
+  Give every path in full: git runs the script from the top of whatever repository you are in. Run this one line from any shell, on any OS. It launches the script with Git's own bash, so do not swap in plain `bash` (on Windows that can start WSL), keep the space after `!` (without it, an interactive bash or zsh reads `!bash` as a history expansion), and do not rewrite the script's steps yourself:
 
   ```
-  git -c "alias.sdk-upgrade-diff=!bash '<script>'" sdk-upgrade-diff --sdk <sdk> --package <package> --new <new-tag> --project <project> --project <test-project> --out <tmp>
+  git -c "alias.sdk-upgrade-diff=! bash '<script>'" sdk-upgrade-diff --sdk <sdk> --package <package> --new <new-tag> --project <project> --project <test-project> --out <tmp>
   ```
 
   It writes its files to `<tmp>` and prints a to-do list. Five of the files are read in full:
