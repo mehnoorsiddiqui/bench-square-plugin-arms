@@ -452,7 +452,7 @@ sdk-upgrade-diff: $old -> $new, compared $src (excluding: $excl_text); files in 
 Read each of these to the end, in parts if it is long. Never cut one short with head, tail or a filter:
   1. used-diff.txt      $(lines "$out/used-diff.txt") lines: the code changes in every SDK file your code uses
   2. removed-used.txt   $removed_n things your code uses that $new removes, each with its doc comment at $old and the
-                        members its file adds: replace each one (skill step 5)
+                        members its file adds: replace each one (skill step 7)
   3. limits-used.txt    $(lines "$out/limits-used.txt") lines: validation limits that changed on the files your code uses
   4. doc-diff.txt       $(lines "$out/doc-diff.txt") lines: doc comments that changed in those files (left out of used-diff.txt)
   5. enum-values.txt    $enums_n enums your code meets: the values added or dropped, and every value at $new for an enum
@@ -464,7 +464,7 @@ Check, then act:
                         act on unless your code builds one of those records
   no-code-change.txt    $(lines "$out/no-code-change.txt") used files whose code did not change: doc comments only (in doc-diff.txt), or
                         no change at all (such as an older enum that a member now has as its type)
-  added.txt             $(lines "$out/added.txt") files $new adds: search them for replacements (step 5)
+  added.txt             $(lines "$out/added.txt") files $new adds: search them for replacements (skill step 7)
   removed.txt           $(lines "$out/removed.txt") files $new removes (the ones your code uses are in removed-used.txt)
 $(lines "$work/changed.txt") SDK files changed; $(lines "$work/used-names.txt") of their $(lines "$work/names.txt") type names appear in your code
 EOF
