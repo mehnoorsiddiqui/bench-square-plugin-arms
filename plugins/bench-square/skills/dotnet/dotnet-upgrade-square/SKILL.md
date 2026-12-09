@@ -69,12 +69,13 @@ Write `<out>/step1-table.md` before any edit. Add one row for:
 Use these columns:
 
 ```
-| Member | Old: type, attributes, default | New: type, attributes, default | Longest value the code builds | What can now come back that could not before | Source file |
-| --- | --- | --- | --- | --- | --- |
+| Member | Old: type, attributes, default | New: type, attributes, default | Longest value the code builds | What can now come back that could not before | Final result when it does | Source file |
+| --- | --- | --- | --- | --- | --- | --- |
 ```
 
 - Fill each row from `used-diff.txt`, `removed-used.txt`, `limits-used.txt` and `enum-values.txt`.
 - "What can now come back" means: missing, null, an empty list, or a new enum value. Write "none" if nothing.
+- For each row with something in "What can now come back", fill "Final result when it does" by tracing it through the code (step 6, parts 1–3). "Compiles", "null-safe" and "same as the old code" are not results.
 - Every cell must be filled. A table in your head does not count.
 
 Now change the package version.
@@ -119,13 +120,13 @@ For each row where something new can now come back, do all five:
 1. **Example.** Write one response that has the new value: the member missing, the new enum value, the empty list.
 2. **Trace.** Follow it through every place your code reads that member, to the final result (a total, a balance, a status, an allow or refuse).
 3. **Judge the result.** Is the final result still correct? Not "does it still run". Watch `==`, `Equals`, dictionary lookups, `switch` and `Where`. A missing value matches nothing, so the record silently drops out of a sum, count or check. If the result is still correct, change nothing and say so.
-4. **Fix the meaning.** Read the member's doc comment to learn what the API means by the new value. A record with a missing member still exists and still counts. Do not:
+4. **Fix the meaning.** Read the member's doc comment to learn what the API means by the new value. A record with a missing member still exists and still counts. If the doc comment does not say when the value is missing, you still have to decide. Not knowing which group a record belongs to does not mean it belongs to none. Do not:
    - leave a comparison because it compiles,
    - filter out records without the value,
    - substitute `""`, a default or a placeholder,
    - throw where the old code returned an answer.
 
-   Throw only if no correct answer exists, and report it.
+   If the old code returned an answer, a correct answer still exists. Return it and report what you chose.
 5. **Test.** If the project has tests, add one that feeds in the example and checks the final result.
 
 Example (invented names, to show the method):
@@ -137,8 +138,8 @@ Trace:    GetFoodTotal -> items.Where(i => i.CategoryId == foodId).Sum(i => i.Pr
 Result:   the item is skipped, so the total is too low. No error. WRONG.
 Bad fix:  i.CategoryId ?? ""            (still skipped)
 Bad fix:  .Where(i => i.CategoryId != null)   (still skipped)
-Good fix: read the doc comment for when CategoryId is left out; get the
-          category another way so the item is still counted
+Good fix: if the doc comment says how to find the category, use it. If not,
+          the item still counts in the total: never drop it, never count it twice
 Test:     feed in the item with no CategoryId; assert the total includes it
 ```
 
