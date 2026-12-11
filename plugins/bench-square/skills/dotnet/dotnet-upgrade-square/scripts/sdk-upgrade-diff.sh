@@ -1,26 +1,42 @@
 #!/usr/bin/env bash
 # sdk-upgrade-diff.sh - find the SDK changes that a consumer codebase meets when it upgrades an SDK.
 #
-# It knows nothing about any one API. It compares two tags of an SDK's source, finds the changed files your
+# It knows nothing about any one API. It compares two versions of an SDK's source, finds the changed files your
 # code uses (by name, through the members it reads or sets, and through the operations it calls), and writes
-# what changed in them, to read before editing. It assumes the APIMatic C# SDK layout: a src/<Name>/ folder
-# with Core/ and Api/, and enums declared as "public static readonly T Name = new(value)" (step 8).
+# what changed in them, to read before editing. It assumes the APIMatic C# SDK layout: a folder <Name>/ with
+# Core/ and Api/, and enums declared as "public static readonly T Name = new(value)" or "new T(value)" (step 8).
 #
 # Usage:
-#   sdk-upgrade-diff.sh --sdk <sdk-source-dir-or-git-url> --new <new-tag> --project <consumer-code-dir>...
-#                       [--old <old-tag> | --package <package-id>] [--out <dir>] [--src <path-in-sdk>]
-#                       [--exclude <path-in-sdk>]... [--api <path-in-sdk>] [--ext cs]
+#   sdk-upgrade-diff.sh --sdk <source> --new <version> --project <consumer-code-dir>...
+#                       [--old <version> | --package <package-id>] [--out <dir>] [--src <path-in-sdk>]
+#                       [--exclude <path-in-sdk>]... [--api <path-in-sdk>] [--ext cs] [--nuget-feed <url>]
 #                       [--limits-regex <regex>] [--comment-regex <regex>]
 #
-#   --sdk      The SDK source: a git checkout, or a git URL, which is cloned into <out>/sdk-src. A partial
-#              clone (--filter=blob:none) works: the files the two tags need are fetched in one request.
-#   --old      The tag you upgrade from. Or give --package <id>: the version is read from that package's
-#              PackageReference in the project's .csproj files. A tag "v<version>" is tried too.
+#   --sdk      Where the SDK's source comes from, in one of these forms:
+#                a git checkout, or a git URL (cloned into <out>/sdk-src): --old and --new are tags or commits.
+#                  A partial clone (--filter=blob:none) works: the files both versions need come in one request.
+#                nuget:<PackageId>: the package of each version, from the local NuGet cache or else --nuget-feed.
+#                  Its source is the commit its .nuspec names (<repository url commit>, written by SourceLink),
+#                  cloned; or else the .cs files the package carries; or else its assembly decompiled with
+#                  ilspycmd (dotnet tool install -g ilspycmd), doc comments taken from the package's XML file.
+#                  --package defaults to <PackageId>.
+#                a folder (not a git checkout) of bundled source: one entry per version, a folder or a .zip,
+#                  .tar.gz, .tgz or .nupkg, named <version>, v<version>, or ending in -<version>, _<version>
+#                  or .<version>.
+#              --sdk can be left out when --old and --new are paths themselves: each a folder or an archive
+#              (.zip, .tar.gz, .tgz, .nupkg) of that version's source.
+#   --old      The version you upgrade from: a tag or commit, a version (nuget: or a folder), or a path. Or give
+#              --package <id>: the version is read from that package's PackageReference or PackageVersion in
+#              the project's .csproj and .props files, and in Directory.Packages.props above the project.
+#              A tag "v<version>" is tried too.
+#   --new      The version you upgrade to, in the same forms.
 #   --project  Folder of the code you upgrade. Repeatable: give the test project too.
-#   --src      SDK folder to compare. Default: the one folder src/<Name>/ that has a Core/ runtime folder.
+#   --src      SDK folder to compare. Default: the one folder that has both a Core/ runtime folder and an Api/
+#              folder (under src/ when there are several), or else the one src/<Name>/ with a Core/.
 #   --exclude  SDK folder to leave out; repeatable. Default when --src is detected: <src>/Core.
 #   --api      SDK folder of the operation classes. Default: <src>/Api.
-#   --out      Where the files go. Default: ${TMPDIR:-/tmp}/sdk-upgrade-diff-<new-tag>.
+#   --out      Where the files go. Default: ${TMPDIR:-/tmp}/sdk-upgrade-diff-<new>.
+#   --nuget-feed  A NuGet v3 flat-container URL. Default: https://api.nuget.org/v3-flatcontainer.
 #
 # Writes to --out (the summary it prints says what to do with each file):
 #   used-files.txt    the changed files your code uses: those whose type it names, those it reaches through a
@@ -42,7 +58,8 @@
 #   removed.txt       files the new version removes (and renamed files, under their old name)
 #
 # Runs on Windows, macOS and Linux. Needs bash 3.2 or later (macOS's own is fine), git 2.30 or later, awk and
-# sort. On Windows, run it with Git's bash, not WSL's: from PowerShell or cmd, plain `bash` can start WSL, where
+# sort; to download a package, curl or wget; to open an archive, unzip, a tar that reads zip files (Windows 10+,
+# macOS) or python3. On Windows, run it with Git's bash, not WSL's: from PowerShell or cmd, plain `bash` can start WSL, where
 # Windows paths do not exist. One launch line that picks the right bash on every OS (the space after "!" keeps
 # interactive bash and zsh from reading "!bash" as a history expansion):
 #   git -c "alias.sdk-upgrade-diff=! bash '<path>/sdk-upgrade-diff.sh'" sdk-upgrade-diff --sdk ... --new ... --project ...
@@ -52,7 +69,7 @@ set -euo pipefail
 
 die() { echo "sdk-upgrade-diff: $*" >&2; exit 2; }
 
-sdk= old= new= out= src= api= package= ext=cs
+sdk= old= new= out= src= api= package= ext=cs feed=https://api.nuget.org/v3-flatcontainer
 projects=()
 excludes=()
 limits_regex='\[(StringLength|MaxLength|MinLength|Range|RegularExpression|Minimum|Maximum)\b'
@@ -72,6 +89,7 @@ while [ $# -gt 0 ]; do
     --ext) ext=${2:?}; shift 2 ;;
     --limits-regex) limits_regex=${2:?}; shift 2 ;;
     --comment-regex) comment_regex=${2:?}; shift 2 ;;
+    --nuget-feed) feed=${2%/}; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
@@ -81,58 +99,254 @@ done
 gv=$(git --version | awk '{ split($3, v, "."); print v[1] * 1000 + v[2] }')
 [ "${gv:-0}" -ge 2030 ] || die "needs git 2.30 or later; found: $(git --version)"
 
-[ -n "$sdk" ] && [ -n "$new" ] && [ ${#projects[@]} -gt 0 ] || die "--sdk, --new and --project are required (see --help)"
-[ -n "$old" ] || [ -n "$package" ] || die "give --old <tag>, or --package <id> to read it from the project (see --help)"
+case "$sdk" in nuget:*) [ -n "${sdk#nuget:}" ] || die "--sdk nuget: needs a package id: nuget:<PackageId>"
+                        package=${package:-${sdk#nuget:}} ;; esac
+[ -n "$new" ] && [ ${#projects[@]} -gt 0 ] || die "--new and --project are required (see --help)"
+[ -n "$old" ] || [ -n "$package" ] || die "give --old <version>, or --package <id> to read it from the project (see --help)"
 for p in "${projects[@]}"; do [ -d "$p" ] || die "--project is not a folder: $p"; done
 
-out=${out:-${TMPDIR:-/tmp}/sdk-upgrade-diff-$new}
-mkdir -p "$out"
-work="$out/.work"
-rm -rf "$work"; mkdir -p "$work"
-
-# The SDK source: clone it when --sdk is a URL.
-case "$sdk" in
-  http://*|https://*|ssh://*|git@*|file://*)
-    url=$sdk; sdk="$out/sdk-src"
-    if git -C "$sdk" rev-parse --git-dir >/dev/null 2>&1; then
-      git -C "$sdk" fetch --quiet --tags origin || { echo "sdk-upgrade-diff: git fetch $url failed" >&2; exit 3; }
-    else
-      git clone --quiet --no-checkout "$url" "$sdk" || { echo "sdk-upgrade-diff: git clone $url failed" >&2; exit 3; }
-    fi ;;
-esac
-git -C "$sdk" rev-parse --git-dir >/dev/null 2>&1 || die "--sdk is not a git checkout or a git URL: $sdk"
-
-# The old version: read it from the package reference when --old is not given.
+# The old version: read it from the package reference when --old is not given: a PackageReference or a
+# PackageVersion (central package management) in the project's .csproj and .props files, or in a
+# Directory.Packages.props in a folder above a project.
 if [ -z "$old" ]; then
-  old=$(for p in "${projects[@]}"; do find "$p" -name '*.csproj' -type f; done | while IFS= read -r f; do
+  old=$(for p in "${projects[@]}"; do
+          find "$p" -type f \( -name '*.csproj' -o -name '*.props' \)
+          d=$(cd "$p" && pwd); while [ -n "$d" ] && [ "$d" != / ]; do
+            [ -f "$d/Directory.Packages.props" ] && echo "$d/Directory.Packages.props"; d=${d%/*}; done
+        done | sort -u | while IFS= read -r f; do
           awk -v pkg="$package" '{ sub(/\r$/, ""); l = tolower($0) }
             index(l, "include=\"" tolower(pkg) "\"") && match($0, /Version="[^"]*"/) { print substr($0, RSTART + 9, RLENGTH - 10) }' "$f"
         done | sort -u)
-  [ -n "$old" ] || die "no PackageReference to $package with a Version in the .csproj files of the project; pass --old"
+  [ -n "$old" ] || die "no PackageReference or PackageVersion to $package with a Version in the project's .csproj or .props files; pass --old"
   [ "$(printf '%s\n' "$old" | grep -c .)" = 1 ] || die "the project references more than one version of $package ($(echo $old)); pass --old"
 fi
+[ -n "$sdk" ] || { [ -e "$old" ] && [ -e "$new" ]; } || die "--sdk is required unless --old and --new are both paths (see --help)"
 
-# A tag, or the tag with a "v" added or taken off.
-resolve() {
+# A name for a version, fit for a tag and a file name: a path's last part without its archive extension.
+label() {
+  local b=${1//\\//}; b=${b%/}; b=${b##*/}
+  case "$b" in *.tar.gz) b=${b%.tar.gz} ;; *.nupkg|*.zip|*.tgz|*.tar) b=${b%.*} ;; esac
+  printf '%s' "${b:-sdk}" | tr -c 'A-Za-z0-9._-' '_'
+}
+out=${out:-${TMPDIR:-/tmp}/sdk-upgrade-diff-$(label "$new")}
+mkdir -p "$out"
+case "$out" in /*|[A-Za-z]:*) ;; *) out="$(pwd)/$out" ;; esac
+work="$out/.work"
+rm -rf "$work"; mkdir -p "$work"
+srcs="$out/.sources"   # unpacked archives and packages, exported and decompiled source, rebuilt every run
+
+# --- Each version's source. from_version sets R_KIND to "git" (R_REPO, R_REV) or "tree" (R_TREE, a folder);
+#     R_ORIGIN to "decompiled" or "source"; and R_PKG to the package folder it came from, if any. ---
+gitfail() { echo "sdk-upgrade-diff: $*" >&2; exit 3; }
+norm_url() { printf '%s' "$1" | tr 'A-Z' 'a-z' | sed -e 's#/*$##' -e 's#\.git$##'; }
+fetched=" "
+# Clones a git URL into <out>/sdk-src (a second URL into <out>/sdk-src-2), or fetches into the clone an earlier
+# run made, once a run. Sets R_REPO. Returns 1 when git fails.
+clone() {
+  local url=$1 d
+  for d in "$out/sdk-src" "$out/sdk-src-2"; do
+    if git -C "$d" rev-parse --git-dir >/dev/null 2>&1; then
+      [ "$(norm_url "$(git -C "$d" config --get remote.origin.url || true)")" = "$(norm_url "$url")" ] || continue
+      case "$fetched" in *" $d "*) ;; *) git -C "$d" fetch --quiet --tags origin || git -C "$d" fetch --quiet --tags origin || return 1 ;; esac
+    else
+      # One retry: a dropped connection is common on large clones.
+      { rm -rf "$d"; git clone --quiet --no-checkout "$url" "$d"; } || { rm -rf "$d"; git clone --quiet --no-checkout "$url" "$d"; } || return 1
+    fi
+    fetched="$fetched$d "; R_REPO=$d; return 0
+  done
+  die "more than two git URLs in $out; pass a new --out"
+}
+# A tag or commit in R_REPO, or the tag with a "v" added or taken off.
+git_rev() {
   local c
   for c in "$1" "v$1" "${1#v}"; do
-    if git -C "$sdk" rev-parse --verify --quiet "$c^{commit}" >/dev/null; then echo "$c"; return 0; fi
+    if git -C "$R_REPO" rev-parse --verify --quiet "$c^{commit}" >/dev/null; then R_KIND=git; R_REV=$c; return 0; fi
   done
-  return 1
+  die "no tag or commit '$1' in $R_REPO (tags: $(git -C "$R_REPO" tag --list | tr '\n' ' '))"
 }
-tags=$(git -C "$sdk" tag --list | tr '\n' ' ')
-r=$(resolve "$old") || die "no tag or commit '$old' in $sdk (tags: ${tags:-none})"; old=$r
-r=$(resolve "$new") || die "no tag or commit '$new' in $sdk (tags: ${tags:-none})"; new=$r
+# Fails when nothing was saved: some curl versions (8.14) exit 0 on an HTTP error when --retry is given.
+fetch_url() {
+  rm -f "$2"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$2" "$1" || return 1
+  elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1" || return 1
+  else die "needs curl or wget to download $1"; fi
+  [ -s "$2" ]
+}
+# A path as Windows programs (ilspycmd) read it, under Git's bash; unchanged elsewhere.
+native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+# tar reading an archive file. GNU tar reads "C:/..." as host "C" unless given --force-local, which bsdtar
+# (macOS, Windows' own tar) does not take.
+tar_x() {
+  if tar --version 2>/dev/null | grep -q 'GNU tar'; then tar --force-local "$@"; else tar "$@"; fi
+}
+unpack() {
+  rm -rf "$2"; mkdir -p "$2"
+  case "$1" in
+    *.tar.gz|*.tgz) tar_x -xzf "$1" -C "$2" || die "cannot unpack $1" ;;
+    *.tar) tar_x -xf "$1" -C "$2" || die "cannot unpack $1" ;;
+    *) if command -v unzip >/dev/null 2>&1; then unzip -q -o "$1" -d "$2" || die "cannot unpack $1"
+       elif tar_x -xf "$1" -C "$2" 2>/dev/null; then :
+       elif command -v python3 >/dev/null 2>&1; then
+         python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2" || die "cannot unpack $1"
+       else die "cannot unpack $1: needs unzip, a tar that reads zip files, or python3"; fi ;;
+  esac
+}
+# The one folder an archive holds, or else the folder itself.
+root_of() {
+  local d=$1 e n=0 only=
+  for e in "$d"/* "$d"/.[!.]*; do [ -e "$e" ] || continue; n=$((n + 1)); only=$e; done
+  if [ "$n" = 1 ] && [ -d "$only" ]; then echo "$only"; else echo "$d"; fi
+}
+# A package folder (an unpacked .nupkg, or a version folder of the NuGet cache): the commit its .nuspec names,
+# or else the .cs files it carries, or else its assembly decompiled. With $3 "decompile", decompiled at once.
+from_package() {
+  local d=$1 v=$2 ns rep url commit id dll tool c
+  R_PKG=$d R_VER=$v
+  ns=$(ls "$d"/*.nuspec 2>/dev/null | head -n 1 || true)
+  [ -n "$ns" ] || die "no .nuspec in the package folder $d"
+  if [ "${3:-}" != decompile ]; then
+  rep=$(tr '\r\n' '  ' < "$ns" | sed -n 's/.*<repository\([^>]*\)>.*/\1/p')
+  url=$(printf '%s' "$rep" | sed -n 's/.*[[:space:]]url="\([^"]*\)".*/\1/p')
+  commit=$(printf '%s' "$rep" | sed -n 's/.*[[:space:]]commit="\([^"]*\)".*/\1/p')
+  if [ -n "$url" ] && [ -n "$commit" ]; then
+    if clone "$url" && { git -C "$R_REPO" cat-file -e "$commit^{commit}" 2>/dev/null \
+                         || git -C "$R_REPO" fetch --quiet origin "$commit"; }; then
+      git -C "$R_REPO" tag -f "nuget/$v" "$commit" >/dev/null
+      R_KIND=git; R_REV="nuget/$v"
+      echo "sdk-upgrade-diff: $v: source is commit $commit of $url (from the package's .nuspec)" >&2
+      return 0
+    fi
+    echo "sdk-upgrade-diff: $v: the package names commit $commit of $url, but git could not fetch it; using the package itself" >&2
+  fi
+  if [ -n "$(find "$d" -type f -name "*.$ext" | head -n 1)" ]; then
+    R_KIND=tree; R_TREE=$d
+    echo "sdk-upgrade-diff: $v: source is the .$ext files the package carries" >&2
+    return 0
+  fi
+  fi
+  id=$(sed -n 's/.*<id>\([^<]*\)<\/id>.*/\1/p' "$ns" | head -n 1)
+  dll=$(find "$d/lib" -type f -iname "$id.dll" 2>/dev/null | sort | head -n 1 || true)
+  [ -n "$dll" ] || dll=$(find "$d/lib" -type f -name '*.dll' 2>/dev/null | sort | head -n 1 || true)
+  [ -n "$dll" ] || die "$v: the package has no repository commit, no .$ext files and no assembly under lib/"
+  tool=
+  for c in ilspycmd ilspycmd.exe ilspycmd.cmd "$HOME/.dotnet/tools/ilspycmd" "$HOME/.dotnet/tools/ilspycmd.exe" "$HOME/.dotnet/tools/ilspycmd.cmd"; do
+    if command -v "$c" >/dev/null 2>&1; then tool=$c; break; fi
+  done
+  [ -n "$tool" ] || die "$v: the package names no source commit and carries no source; install ilspycmd to decompile it (dotnet tool install -g ilspycmd), or pass the source as --old/--new paths"
+  echo "sdk-upgrade-diff: $v: decompiling $(basename "$dll") with ilspycmd (no source in the package; doc comments come from its XML file)" >&2
+  rm -rf "$srcs/$slot-decompiled"; mkdir -p "$srcs/$slot-decompiled"
+  "$tool" -p --nested-directories -o "$(native "$srcs/$slot-decompiled")" "$(native "$dll")" >/dev/null 2>&1 \
+    || die "$v: ilspycmd failed on $dll (it needs --nested-directories: update it with dotnet tool update -g ilspycmd)"
+  R_KIND=tree; R_TREE="$srcs/$slot-decompiled"; R_ORIGIN=decompiled
+}
+# A path given for a version: a folder (a package folder if it holds a .nuspec), or an archive.
+from_path() {
+  local p=$1 v=$2
+  if [ -d "$p" ]; then
+    if ls "$p"/*.nuspec >/dev/null 2>&1; then from_package "$p" "$v"; else R_KIND=tree; R_TREE=$p; fi
+    return 0
+  fi
+  [ -f "$p" ] || die "not a folder or an archive: $p"
+  unpack "$p" "$srcs/$slot-unpacked"
+  case "$p" in *.nupkg) from_package "$srcs/$slot-unpacked" "$v" ;; *) R_KIND=tree; R_TREE=$(root_of "$srcs/$slot-unpacked") ;; esac
+}
+from_nuget() {
+  local id=$1 v=${2#v} lid lv d
+  lid=$(printf '%s' "$id" | tr 'A-Z' 'a-z'); lv=$(printf '%s' "$v" | tr 'A-Z' 'a-z')
+  d="${NUGET_PACKAGES:-$HOME/.nuget/packages}/$lid/$lv"
+  if ls "$d"/*.nuspec >/dev/null 2>&1; then from_package "$d" "$v"; return 0; fi
+  mkdir -p "$srcs"
+  echo "sdk-upgrade-diff: downloading $id $v from $feed" >&2
+  fetch_url "$feed/$lid/$lv/$lid.$lv.nupkg" "$srcs/$slot.nupkg" || die "cannot download $id $v from $feed (check the id and version, or pass --nuget-feed)"
+  unpack "$srcs/$slot.nupkg" "$srcs/$slot-unpacked"
+  from_package "$srcs/$slot-unpacked" "$v"
+}
+# One folder or archive in the bundle folder --sdk for a version.
+from_bundle() {
+  local v=${1#v} e b
+  for e in "$sdk"/*; do
+    b=${e##*/}; case "$b" in *.tar.gz) b=${b%.tar.gz} ;; *.nupkg|*.zip|*.tgz|*.tar) b=${b%.*} ;; esac
+    case "$b" in "$v"|"v$v"|*[-_.]"$v"|*[-_.]"v$v") from_path "$e" "$v"; return 0 ;; esac
+  done
+  die "no folder or archive for version $v in $sdk (entries: $(ls "$sdk" | tr '\n' ' '))"
+}
+from_version() {
+  R_KIND= R_REPO= R_REV= R_TREE= R_ORIGIN=source R_PKG= R_VER=
+  if [ -e "$1" ]; then from_path "$1" "$(label "$1")"; return 0; fi
+  case "$sdk" in
+    nuget:*) from_nuget "${sdk#nuget:}" "$1" ;;
+    http://*|https://*|ssh://*|git@*|file://*) clone "$sdk" || gitfail "git clone or fetch of $sdk failed"; git_rev "$1" ;;
+    *) if git -C "$sdk" rev-parse --git-dir >/dev/null 2>&1; then R_REPO=$sdk; git_rev "$1"
+       elif [ -d "$sdk" ]; then from_bundle "$1"
+       else die "--sdk is not a git checkout, a git URL, nuget:<id> or a folder: $sdk"; fi ;;
+  esac
+}
 
-# The SDK folder to compare. APIMatic C# SDKs keep their runtime in src/<Name>/Core.
-if [ -z "$src" ]; then
-  cands=$(git -C "$sdk" ls-tree -d --name-only "$new" src/ 2>/dev/null | while read -r d; do
-    git -C "$sdk" cat-file -e "$new:$d/Core" 2>/dev/null && echo "$d"; done || true)
-  [ "$(printf '%s\n' "$cands" | grep -c .)" = 1 ] || die "cannot tell which SDK folder to compare; pass --src (candidates: ${cands:-none})"
-  src=$cands
-  [ ${#excludes[@]} -gt 0 ] || excludes=("$src/Core")
+rm -rf "$srcs"; mkdir -p "$srcs"
+keep() { eval "${1}_kind=\$R_KIND ${1}_repo=\$R_REPO ${1}_rev=\$R_REV ${1}_tree=\$R_TREE ${1}_origin=\$R_ORIGIN ${1}_pkg=\$R_PKG ${1}_ver=\$R_VER"; }
+slot=old; from_version "$old"; keep o
+slot=new; from_version "$new"; keep n
+# Decompiled code against written source would differ on every line. When one version had to be decompiled,
+# decompile the other one's package too.
+if [ "$o_origin" != "$n_origin" ]; then
+  for s in o n; do
+    eval "org=\$${s}_origin pkg=\$${s}_pkg ver=\$${s}_ver"
+    [ "$org" = source ] || continue
+    [ -n "$pkg" ] || die "one version is decompiled from its package and the other is source; comparing them would show every line changed. Give both versions the same way: both as packages, or both as source"
+    echo "sdk-upgrade-diff: $ver: decompiling its package too, so that both versions read the same way" >&2
+    if [ "$s" = o ]; then slot=old; else slot=new; fi
+    from_package "$pkg" "$ver" decompile; keep "$s"
+  done
 fi
-api=${api:-$src/Api}
+if [ "$o_kind$n_kind" = gitgit ] && [ "$o_repo" = "$n_repo" ]; then
+  sdk=$o_repo; old=$o_rev; new=$n_rev
+else
+  # Not two commits of one repository: commit both trees to a repository of their own, one tag each, so that
+  # every step below reads them the same way. A version that is a commit is exported first.
+  for s in o n; do
+    eval "k=\$${s}_kind r=\$${s}_repo v=\$${s}_rev"
+    if [ "$k" = git ]; then
+      d="$srcs/$s-export"; mkdir -p "$d"
+      git -C "$r" archive --format=tar "$v" | tar -xf - -C "$d" || gitfail "git archive $v failed in $r"
+      eval "${s}_tree=\$d"
+    fi
+  done
+  lo=$(label "$old"); ln=$(label "$new")
+  [ "$lo" != "$ln" ] || { lo="$lo-old"; ln="$ln-new"; }
+  git check-ref-format "refs/tags/$lo" || lo=old
+  git check-ref-format "refs/tags/$ln" || ln=new
+  sdk="$out/sdk-trees"; rm -rf "$sdk"; git init --quiet "$sdk" || gitfail "git init $sdk failed"
+  # core.fileMode=false: the two trees can come from sources that set the executable bit differently (a zip,
+  # a folder copied from Windows); a mode change alone would mark every file changed.
+  gt() { git --git-dir="$sdk/.git" -c core.autocrlf=input -c core.safecrlf=false -c core.fileMode=false -c user.name=sdk-upgrade-diff \
+           -c user.email=sdk-upgrade-diff@localhost -c commit.gpgsign=false -c tag.gpgsign=false "$@"; }
+  for s in o n; do
+    eval "t=\$${s}_tree"; [ "$s" = o ] && l=$lo || l=$ln
+    ( cd "$t" && gt --work-tree=. add -A . ) || gitfail "git add of $t failed"
+    gt commit --quiet --no-verify --allow-empty -m "$l" || gitfail "git commit failed in $sdk"
+    gt tag -f "$l" >/dev/null || gitfail "git tag failed in $sdk"
+  done
+  old=$lo; new=$ln
+fi
+
+# The SDK folder to compare: the one folder that has both a Core/ runtime folder and an Api/ folder (APIMatic C#
+# SDKs: src/<Name>/), the one under src/ when there are several; or else the one src/<Name>/ with a Core/.
+if [ -z "$src" ]; then
+  git -C "$sdk" ls-tree -r --name-only "$new" | awk '{ n = split($0, p, "/"); d = "."; dirs[d]
+      for (i = 1; i < n; i++) { d = (i == 1) ? p[1] : d "/" p[i]; dirs[d] } }
+    END { for (d in dirs) { q = (d == ".") ? "" : d "/"; if ((q "Core") in dirs) print ((q "Api") in dirs ? "both" : "core") "\t" d } }' \
+    | sort > "$work/src-cands.tsv" || gitfail "git ls-tree $new failed"
+  cands=$(awk -F '\t' '$1 == "both" { print $2 }' "$work/src-cands.tsv")
+  [ "$(printf '%s\n' "$cands" | grep -c .)" -le 1 ] || cands=$(printf '%s\n' "$cands" | grep '^src/' || true)
+  [ -n "$cands" ] || cands=$(awk -F '\t' '$1 == "core" && $2 ~ /^src\/[^\/]+$/ { print $2 }' "$work/src-cands.tsv")
+  [ "$(printf '%s\n' "$cands" | grep -c .)" = 1 ] || die "cannot tell which SDK folder to compare; pass --src (candidates: $(echo ${cands:-none}))"
+  src=$cands
+  [ "$src" = . ] && pre= || pre="$src/"
+  [ ${#excludes[@]} -gt 0 ] || excludes=("${pre}Core")
+else
+  src=${src%/}; [ "$src" = . ] && pre= || pre="$src/"
+fi
+api=${api:-${pre}Api}
 spec=("$src")
 excl_text=nothing
 if [ ${#excludes[@]} -gt 0 ]; then
@@ -153,6 +367,21 @@ proj_grep() {
     else git -C "$p" grep --no-index --exclude-standard "$@" -- "*.$ext" || true; fi | P="$p/" awk -v loc="$loc" '
       { sub(/\r$/, ""); print (loc ? ENVIRON["P"] : "") $0 }'
   done
+}
+# Prints "tag:path:declaration" for every line of the SDK files $2... at both tags that matches the ERE $1, with
+# the lines that continue it joined on, up to the line where its parentheses close: a signature that runs over
+# several lines comes out whole. Anything from "=>" or "{" on (the body) is cut off.
+sdk_decls() {
+  local re=$1; shift
+  { git -C "$sdk" grep -E '^' "$old" -- "$@" || true; git -C "$sdk" grep -E '^' "$new" -- "$@" || true; } | RE="$re" awk '
+    BEGIN { re = ENVIRON["RE"] }
+    function emit() { sub(/[ \t]*(=>|\{).*$/, "", acc); print key ":" acc; acc = "" }
+    { sub(/\r$/, ""); i = index($0, ":"); r = substr($0, i + 1); j = index(r, ":"); k = substr($0, 1, i + j - 1); l = substr(r, j + 1)
+      if (k != key) { if (acc != "") emit(); key = k }
+      if (acc == "") { if (l !~ re) next; acc = l; depth = 0; n = 0 } else { sub(/^[ \t]+/, "", l); acc = acc " " l }
+      t = l; o = gsub(/\(/, "", t); t = l; c = gsub(/\)/, "", t); depth += o - c
+      if (depth <= 0 || l ~ /;|=>|\{/ || ++n >= 30) emit() }
+    END { if (acc != "") emit() }'
 }
 lines() { awk 'END { print NR }' "$1"; }
 list_used() { awk '{ sub(/\r$/, "") } NF && !/^#/ && !seen[$0]++' "$out/used-files.txt"; }
@@ -235,31 +464,54 @@ awk -F/ -v ext=".$ext" 'FILENAME == ARGV[1] { u[$0]; next }
   { b=$NF; if (substr(b, length(b)-length(ext)+1) == ext && substr(b, 1, length(b)-length(ext)) in u) print $0 "\tnamed in your code" }' \
   "$work/used-names.txt" "$work/changed.txt" | append_used
 
-#    b. Called: the operation file of each operation the code calls (receiver.Operation(...)), and the files of
-#       the types in that operation's signature at either tag.
+#    b. Called: the operation file of each operation the code calls, and the files of the types in that
+#       operation's signature at either tag, read whole however many lines it runs over. A call is ".Op(" on any
+#       receiver: client.Group.Op(...), but also a variable the group was saved in (var g = client.Group;
+#       g.Op(...)), an injected field (_group.Op(...)) or a call on the next line (client.Group\n .Op(...)). It
+#       counts for each operation class that has an operation of that name and that your code reaches: it names
+#       the class (a declared or injected type) or a client property of that type (client.Group).
 { g ls-tree --name-only "$old" "$api/"; g ls-tree --name-only "$new" "$api/"; } 2>/dev/null \
   | awk -F/ -v ext=".$ext" '{ b=$NF; if (substr(b, length(b)-length(ext)+1) == ext) print substr(b, 1, length(b)-length(ext)) }' \
   | sort -u > "$work/api-names.txt"
+: > "$work/calls.txt"
 if [ -s "$work/api-names.txt" ]; then
-  proj_grep -h -o -E '\.[A-Z][A-Za-z0-9_]*\.[A-Z][A-Za-z0-9_]*[[:space:]]*\(' \
-    | awk 'FILENAME == ARGV[1] { a[$0]; next } { s = $0; gsub(/[.([:space:]]+/, " ", s); split(s, w, " "); if (w[1] in a) print w[1] "." w[2] }' \
-      "$work/api-names.txt" - | sort -u > "$work/calls.txt"
-else
-  : > "$work/calls.txt"
+  # Every public method of the operation classes at either tag, its whole declaration on one line, and from it
+  # "Class<TAB>Operation".
+  sdk_decls 'public[^(=]*[[:space:]][A-Za-z_][A-Za-z0-9_]*[[:space:]]*(<[^>]*>)?[[:space:]]*\(' "$api" > "$work/api-decls.txt"
+  awk -v ext=".$ext" '{ i = index($0, ":"); r = substr($0, i + 1); j = index(r, ":"); path = substr(r, 1, j - 1); line = substr(r, j + 1)
+      c = path; sub(/.*\//, "", c); c = substr(c, 1, length(c) - length(ext))
+      sig = line; sub(/\(.*/, "", sig); sub(/[ \t]*<[^<>]*>[ \t]*$/, "", sig); sub(/[ \t]+$/, "", sig)
+      n = split(sig, w, /[^A-Za-z0-9_]+/); print c "\t" w[n] }' "$work/api-decls.txt" | sort -u > "$work/api-ops.tsv"
+  # The client properties of an operation class's type, at either tag: "Property<TAB>Class".
+  api_alt=$(paste -sd'|' "$work/api-names.txt")
+  sdk_grep "public[[:space:]]+([A-Za-z_][A-Za-z0-9_.]*\.)?($api_alt)[?]?[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*(\{|=>|=|;|$)" "${spec[@]}" \
+    | AN="$work/api-names.txt" awk 'BEGIN { while ((getline a < ENVIRON["AN"]) > 0) api[a] }
+      { sub(/\r$/, ""); i = index($0, ":"); r = substr($0, i + 1); j = index(r, ":"); l = substr(r, j + 1)
+        sub(/^.*public[ \t]+/, "", l); n = split(l, w, /[ \t]+/); t = w[1]; sub(/\?$/, "", t); sub(/^.*\./, "", t)
+        p = w[2]; sub(/[^A-Za-z0-9_].*$/, "", p); if ((t in api) && p != "") print p "\t" t }' | sort -u > "$work/api-props.tsv"
+  # The operation classes your code reaches, by class name or by property name.
+  { cat "$work/api-names.txt"; cut -f1 "$work/api-props.tsv"; } | sort -u > "$work/api-words.txt"
+  proj_grep -h -o -w -F -f "$work/api-words.txt" | sort -u > "$work/used-api-words.txt"
+  awk -F '\t' 'FILENAME == ARGV[1] { u[$0]; next } FILENAME == ARGV[2] { if ($1 in u) print $2; next } ($0 in u)' \
+    "$work/used-api-words.txt" "$work/api-props.tsv" "$work/api-names.txt" | sort -u > "$work/used-api.txt"
+  # The names your code calls with a dot before them, then the operations they are.
+  proj_grep -h -o -E '\.[[:space:]]*[A-Z][A-Za-z0-9_]*[[:space:]]*(<[^<>()]*>)?[[:space:]]*\(' \
+    | awk '{ s = $0; sub(/^\.[ \t]*/, "", s); sub(/[^A-Za-z0-9_].*$/, "", s); print s }' | sort -u > "$work/called-names.txt"
+  awk -F '\t' 'FILENAME == ARGV[1] { called[$0]; next } FILENAME == ARGV[2] { reached[$0]; next }
+    ($1 in reached) && ($2 in called) { print $1 "." $2 }' "$work/called-names.txt" "$work/used-api.txt" "$work/api-ops.tsv" \
+    | sort -u > "$work/calls.txt"
 fi
 if [ -s "$work/calls.txt" ]; then
   API="$api" awk -F. -v ext=".$ext" '{ ops[$1] = ops[$1] ", " $0 } END { for (c in ops) print ENVIRON["API"] "/" c ext "\toperation your code calls: " substr(ops[c], 3) }' \
     "$work/calls.txt" | awk -F '\t' 'FILENAME == ARGV[1] { ch[$0]; next } ($1 in ch)' "$work/changed.txt" - | sort | append_used
-  call_files=(); while IFS= read -r c; do call_files+=("$api/$c.$ext"); done < <(cut -d. -f1 "$work/calls.txt" | sort -u)
-  ops_alt=$(cut -d. -f2 "$work/calls.txt" | sort -u | paste -sd'|' -)
-  sdk_grep "public[^(=]*[[:space:]]($ops_alt)[[:space:]]*\(" "${call_files[@]}" \
-    | awk -v ext=".$ext" 'FILENAME == ARGV[1] { call[$0]; next }
-      { sub(/\r$/, ""); i = index($0, ":"); r = substr($0, i + 1); j = index(r, ":"); path = substr(r, 1, j - 1); line = substr(r, j + 1)
+  awk -v ext=".$ext" 'FILENAME == ARGV[1] { call[$0]; next }
+      { i = index($0, ":"); r = substr($0, i + 1); j = index(r, ":"); path = substr(r, 1, j - 1); line = substr(r, j + 1)
         c = path; sub(/.*\//, "", c); c = substr(c, 1, length(c) - length(ext))
-        sig = line; sub(/\(.*/, "", sig); n = split(sig, w, /[^A-Za-z0-9_]+/); op = w[n]; if (!((c "." op) in call)) next
+        sig = line; sub(/\(.*/, "", sig); sub(/[ \t]*<[^<>]*>[ \t]*$/, "", sig); sub(/[ \t]+$/, "", sig)
+        n = split(sig, w, /[^A-Za-z0-9_]+/); op = w[n]; if (!((c "." op) in call)) next
         t = line; gsub(/[^A-Za-z0-9_]+/, " ", t); m = split(t, tk, " ")
         for (k = 1; k <= m; k++) if (tk[k] ~ /^[A-Z]/ && tk[k] != op && tk[k] != "Task" && tk[k] != "ValueTask") print tk[k] "\trequest or response of " c "." op " (your code calls it)" }' \
-      "$work/calls.txt" - | token_files "$work/index.txt" | sort -u -t "$(printf '\t')" -k1,1 | route
+    "$work/calls.txt" "$work/api-decls.txt" | token_files "$work/index.txt" | sort -u -t "$(printf '\t')" -k1,1 | route
 fi
 
 #    c. Reached: the type of every member your code reads or sets (its name appears in your code) on a file
@@ -372,14 +624,18 @@ awk -F/ -v ext=".$ext" 'FILENAME == ARGV[1] { split($0, rn, "\t"); ren[rn[1]] = 
 cut -f2 "$work/removed-members.tsv" | sort -u > "$work/removed-names.txt"
 if [ -s "$work/removed-names.txt" ]; then proj_grep -h -o -w -F -f "$work/removed-names.txt" | sort -u > "$work/removed-used-names.txt"
 else : > "$work/removed-used-names.txt"; fi
-# Prints the declaration of $3 in $1 at tag $2 with the doc comment and attributes above it.
+# Prints the declaration of $3 in $1 at tag $2 with the doc comment and attributes above it, and the lines that
+# continue it up to where its parentheses close.
 old_decl() {
   git -C "$sdk" show "$2:$1" 2>/dev/null | awk -v name="$3" -v kind="$4" -v tag="$2" '
     { sub(/\r$/, "") }
+    depth > 0 { print; t = $0; o = gsub(/\(/, "", t); t = $0; c = gsub(/\)/, "", t); depth += o - c
+      if ($0 ~ /;|=>|\{/ || ++n >= 30) depth = 0; next }
     /^[ \t]*(\/\/\/|\[)/ { buf = buf $0 "\n"; next }
     { hit = (kind == "type") ? match($0, "(class|record|struct|interface|enum)[ \t]+" name "([^A-Za-z0-9_]|$)") \
                              : ($0 ~ /public[ \t]/ && match($0, "[ \t]" name "[ \t]*(\\{|\\()"))
-      if (hit) { printf "%s%s\n", buf, $0; found = 1 }
+      if (hit) { printf "%s%s\n", buf, $0; found = 1
+        if (kind != "type" && $0 !~ /;|=>|\{/) { t = $0; o = gsub(/\(/, "", t); t = $0; c = gsub(/\)/, "", t); depth = o - c; n = 0 } }
       buf = "" }
     END { if (!found) print "  (declaration not found at " tag ")" }'
 }
@@ -409,19 +665,19 @@ old_decl() {
   } >> "$out/removed-used.txt"
 done
 
-# 8. Enum values: every "public static readonly T Name = new(value)" of type T in a used file named T. The full
-#    list is printed for an enum that is new, that gained or dropped a value, or that is the new type of a member
+# 8. Enum values: every "public static readonly T Name = new(value)" (or "new T(value)", as decompiled source
+#    has it) of type T in a used file named T. The full list is printed for an enum that is new, that gained or dropped a value, or that is the new type of a member
 #    whose type changed (used-files.txt's "the type of" lines): that is where your code maps strings to members.
 #    An enum that is none of these gets one line.
 awk '/^# the type of /{ t = 1; next } t && NF { print } { t = 0 }' "$out/used-files.txt" | sort -u > "$work/typed-enums.txt"
 if [ ${#used[@]} -gt 0 ]; then
-  sdk_grep 'public[[:space:]]+static[[:space:]]+readonly[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*new\(' "${used[@]}" \
+  sdk_grep 'public[[:space:]]+static[[:space:]]+readonly[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*new([[:space:]]+[A-Za-z_][A-Za-z0-9_.]*)?[[:space:]]*\(' "${used[@]}" \
     | sort -s -t: -k2,2 | awk -v o="$old" -v nw="$new" -v ext=".$ext" '
       FILENAME == ARGV[1] { sub(/\r$/, ""); typed[$0]; next }
       { sub(/\r$/, ""); i = index($0, ":"); tag = substr($0, 1, i - 1); r = substr($0, i + 1); j = index(r, ":"); path = substr(r, 1, j - 1); l = substr(r, j + 1)
         t = path; sub(/.*\//, "", t); t = substr(t, 1, length(t) - length(ext))
         s = l; sub(/^.*readonly[ \t]+/, "", s); split(s, w, /[ \t=]+/); if (w[1] != t) next
-        v = l; sub(/^.*new\(/, "", v); sub(/\).*$/, "", v)
+        v = l; sub(/^.*=[ \t]*new[^(]*\(/, "", v); sub(/\).*$/, "", v)
         if (tag == o) { old[path, w[2]] = v; hasold[path] = 1 } else { if (!((path, w[2]) in nv)) { if (!(path in types)) plist[++np] = path; order[path] = order[path] SUBSEP w[2]; nv[path, w[2]] = v; types[path] = t } } }
       END {
         for (q = 1; q <= np; q++) { p = plist[q]

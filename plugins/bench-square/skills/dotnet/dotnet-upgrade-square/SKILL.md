@@ -34,8 +34,10 @@ Rules for this line:
 - Copy it as written. It works from PowerShell, cmd, bash and zsh.
 - Do not replace it with plain `bash` (on Windows that can start WSL).
 - Keep the space after `!`. Without it, an interactive bash or zsh reads `!bash` as a history expansion.
-- Do not clone the SDK yourself. The script clones it.
-- If the script stops with an error, fix the one thing the error names (a tag, a path, the git version) and run the same line again. If it cannot find the old version in the `.csproj`, replace `--package ApimaticBench.Square` with `--old <old-tag>`.
+- Do not clone, download or unpack the SDK yourself. The script does it.
+- If the clone fails, or the repository is gone, replace `--sdk https://...` with `--sdk nuget:ApimaticBench.Square`. The script then gets each version's NuGet package and uses the source commit the package names. If there is none, it decompiles the package (this needs `ilspycmd`).
+- If you were given the SDK source as folders or archives (`.zip`, `.tar.gz`, `.nupkg`), drop `--sdk` and `--package` and pass `--old <old-source-path> --new <new-source-path>`. If there is one folder with an entry per version, pass it as `--sdk <folder>` and keep `--new <new-tag>`.
+- If the script stops with an error, fix the one thing the error names (a tag, a path, the git version) and run the same line again. If it cannot find the old version in the `.csproj` or `.props` files, replace `--package ApimaticBench.Square` with `--old <old-tag>`.
 
 ## 2. Read everything the script wrote
 
